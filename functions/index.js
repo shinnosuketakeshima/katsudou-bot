@@ -5,14 +5,12 @@ const {google} = require("googleapis");
 const crypto = require("crypto");
 const path = require("path");
 
-// 設定（環境変数または直接入力）
+// 設定（Firebase Secret Managerから環境変数で読み込む）
 const config = {
-  channelAccessToken: "+RWBLy65dMCRw/ojPPU8l5g2FtXG6Vrvaoz++Th0fC5F0g/" +
-      "aUoqELCObHIGB28ipeKqDnmmw90cUlIuS/0LD4mqCBdW3TObA1hXFCNrivDODCq" +
-      "ASOqjocy8uZGbHwVtYURI91a0q38o72WPBfXNtoQdB04t89/1O/w1cDnyilFU=",
-  channelSecret: "U47b5173587d2d8cae4038b7c5311c6c2",
-  geminiApiKey: "AIzaSyApP1-trvtqvkaqraWAT9MSO7u60puPlhY",
-  googleDriveFolderId: "1QFBrbBqGRdTdgsyCpum-g4TIaK3SQfmz",
+  channelAccessToken: process.env.LINE_CHANNEL_ACCESS_TOKEN,
+  channelSecret: process.env.LINE_CHANNEL_SECRET,
+  geminiApiKey: process.env.GEMINI_API_KEY,
+  googleDriveFolderId: process.env.GOOGLE_DRIVE_FOLDER_ID,
 };
 
 const verifyLineSignature = (body, signature) => {
