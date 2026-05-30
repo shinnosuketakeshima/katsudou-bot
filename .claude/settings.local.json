@@ -1,7 +1,11 @@
 {
   "permissions": {
     "allow": [
-      "Bash(grep -E \"\\\\.\\(js|json\\)$\")"
+      "Bash(grep -E \"\\\\.\\(js|json\\)$\")",
+      "Bash(git push *)",
+      "Bash(rm -f .claude/.settings.local.json.swp)",
+      "Bash(git add *)",
+      "Bash(git commit *)"
     ]
   }
 }
