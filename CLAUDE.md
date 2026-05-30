@@ -13,7 +13,7 @@ The application consists of a single Cloud Function (`lineWebhook`) that:
 1. Receives messages from LINE via webhook
 2. Detects file/image attachments
 3. Downloads the content from LINE's blob storage
-4. Analyzes the document/image using Google Gemini 2.5 Flash model
+4. Analyzes the document/image using Google Gemini 1.5 Flash model
 5. Generates Markdown output with metadata (deadlines, event dates)
 6. Uploads the analysis to Google Drive in a specified folder for Obsidian
 
@@ -86,85 +86,101 @@ Streams Cloud Function logs for debugging.
 
 ## Configuration
 
-⚠️ **CRITICAL SECURITY ISSUE**: API credentials are currently hardcoded in `functions/index.js` (lines 8-14). These **must** be moved to Firebase Secrets or environment variables before deploying or sharing this repository. Exposed credentials can be abused to run up API costs or access unauthorized data.
-
 ### Current Config Structure
-All configuration is in `functions/index.js` in the `config` object:
-- `channelAccessToken` - LINE Messaging API channel token
-- `channelSecret` - LINE Messaging API channel secret (not currently used for webhook signature verification)
-- `geminiApiKey` - Google Generative AI API key
-- `googleDriveFolderId` - Target Google Drive folder for analysis results
+All configuration is in `functions/index.js` (lines 8-14) and loaded from environment variables:
+- `LINE_CHANNEL_ACCESS_TOKEN` - LINE Messaging API channel token
+- `LINE_CHANNEL_SECRET` - LINE Messaging API channel secret (used for webhook signature verification)
+- `GEMINI_API_KEY` - Google Generative AI API key
+- `GOOGLE_DRIVE_FOLDER_ID` - Target Google Drive folder for analysis results
 
-The Google Drive authentication uses `functions/service-account-key.json` with scopes: `https://www.googleapis.com/auth/drive.file`
+Credentials are stored in Firebase Secret Manager and injected as environment variables at runtime. The Google Drive authentication uses `functions/service-account-key.json` (Git-ignored) with scopes: `https://www.googleapis.com/auth/drive`
 
 ### Pre-Deployment Setup
 1. Create a Firebase project and service account in Google Cloud Console
 2. Download the service account key JSON and save as `functions/service-account-key.json` (Git-ignored)
 3. Create a Google Drive folder for analysis results and note its folder ID
-4. Obtain LINE Channel Access Token and Secret from LINE Developer Console
-5. Obtain a Google Generative AI API key from Google AI Studio
-6. Move all secrets to Firebase Secrets Manager or environment variables before deploying
+4. Add secrets to Firebase Secret Manager:
+   ```bash
+   gcloud secrets create LINE_CHANNEL_ACCESS_TOKEN --replication-policy="automatic" --data-file=- <<< "YOUR_TOKEN"
+   gcloud secrets create LINE_CHANNEL_SECRET --replication-policy="automatic" --data-file=- <<< "YOUR_SECRET"
+   gcloud secrets create GEMINI_API_KEY --replication-policy="automatic" --data-file=- <<< "YOUR_API_KEY"
+   gcloud secrets create GOOGLE_DRIVE_FOLDER_ID --replication-policy="automatic" --data-file=- <<< "YOUR_FOLDER_ID"
+   ```
+5. Grant Cloud Functions service account permission to access secrets
+6. Configure environment variables in `functions/.env.local` for local development (Git-ignored)
 
 ## Main Function: lineWebhook
 
-Located in `functions/index.js` (lines 28-104):
+Located in `functions/index.js` (lines 36-164):
 
-- **Trigger:** HTTPS webhook (line 28)
-- **Request handling:** Processes LINE webhook events (line 30)
-- **Supported message types:** Files and images (line 37); other message types are silently ignored
-- **AI Model:** Gemini 2.5 Flash (line 49)
+- **Trigger:** HTTPS webhook (line 36)
+- **Webhook signature verification:** Validates `X-Line-Signature` header using `verifyLineSignature()` (lines 16-22, 37-42). Rejects unsigned or invalid requests with 401.
+- **Supported message types:** Files and images (lines 53-54); other message types are silently ignored
+- **AI Model:** Gemini 2.5 Flash (line 85)
 - **Workflow:**
-  1. Retrieves content from LINE blob storage (lines 40-46)
-  2. Sends to Gemini 2.5 Flash for analysis with categorization prompt (lines 49-57)
-  3. Saves Markdown result to Google Drive in specified folder (lines 63-79)
-  4. Replies to user on LINE with confirmation (lines 82-88)
+  1. Validates LINE webhook signature (lines 37-42)
+  2. Retrieves content from LINE blob storage with error handling (lines 58-79)
+  3. Sends to Gemini 2.5 Flash for analysis with categorization prompt (lines 84-116)
+  4. Saves Markdown result to Google Drive in specified folder (lines 120-133)
+  5. Replies to user on LINE with confirmation (lines 136-142)
 
 ### Error Handling
 
-- **Uncaught errors:** File download and Gemini calls are not wrapped in try-catch. If either fails, the webhook responds with 200 OK but never replies to the user.
-- **Caught errors:** Google Drive and LINE reply operations have try-catch; failures trigger an error reply to the user.
-- **Improvement needed:** Wrap the entire event handler in try-catch to prevent silent failures.
+- **Comprehensive try-catch**: The event handler wraps the entire workflow in nested try-catch blocks (lines 52-160)
+- **Blob download failures** (lines 58-79): Caught and user notified with error reply
+- **Gemini analysis failures** (lines 83-116): Caught and user notified with error reply
+- **Google Drive/LINE reply failures** (lines 119-156): Caught with nested try-catch to prevent silent failures
+- **Unexpected errors** (lines 158-160): Outer catch logs any unexpected errors in event processing
+- All user-facing errors trigger a reply message on LINE (lines 112-114, 146-151)
 
 ### Concurrency Behavior
 
-- Uses `Promise.all()` on webhook events (line 36), meaning all file/image messages in a single webhook request are processed concurrently.
+- Uses `Promise.all()` on webhook events (line 51), meaning all file/image messages in a single webhook request are processed concurrently.
 - This can lead to parallel Gemini and Drive API calls. Be aware of rate limits if receiving many messages simultaneously.
-- No retry logic for transient failures.
+- No retry logic for transient failures. Failed messages fail independently without affecting other messages in the batch.
 
 ## Testing
 
 Currently, there are no test files. When adding tests, prioritize:
 
-1. **Webhook validation**: Verify LINE webhook signature verification (currently missing—`channelSecret` is unused)
-2. **Message type handling**: Test file/image message processing vs. other message types (currently only file/image are handled)
+1. **Webhook signature validation**: Verify that invalid/missing `X-Line-Signature` headers return 401, and valid signatures are accepted
+2. **Message type handling**: Test file/image message processing vs. other message types (currently only file/image are handled; others are silently ignored)
 3. **Error scenarios**: 
    - Gemini API failures (network error, rate limit, invalid request)
    - Google Drive failures (quota exceeded, permission denied, folder not found)
    - LINE blob download failures
    - Reply message failures
-4. **Integration**: Mock external API responses to test the full flow without calling real APIs
+4. **MIME type detection**: Verify that files default to `application/pdf` and images use `image/jpeg`
+5. **Integration**: Mock external API responses to test the full flow without calling real APIs
 
 The `firebase-functions-test` package is available as a dev dependency. Use the Firebase emulator (`npm run serve`) for local testing before deploying.
 
 ## Common Modifications
 
 ### Changing the Gemini Analysis Prompt
-Edit the `prompt` variable (lines 50-52). The current prompt:
-- Categorizes documents as reports/schedules/notifications
-- Extracts deadline and event dates as YAML frontmatter
+Edit the `prompt` variable (lines 86-91). The current prompt:
+- Categorizes documents as reports/schedules/notifications (in Japanese: 報告書、日程・スケジュール、連絡事項)
+- Extracts deadline and event dates as YAML frontmatter (`deadline: YYYY-MM-DD`, `event_date: YYYY-MM-DD`)
 - Outputs in Markdown format for Obsidian
 
 ### Adding Support for New Message Types
-Edit the condition on line 37 to include additional message types (e.g., `event.message.type === 'video'`). Note: You'll need to handle MIME type detection and Gemini's supported input formats for each type.
+Edit the condition on lines 53-54 to include additional message types (e.g., `event.message.type === 'video'`). Note: You'll also need to update the MIME type detection logic (lines 93-94) to handle the new type and ensure Gemini supports it.
 
 ### Updating the Gemini Model
-The model is specified on line 49 as `"gemini-2.5-flash"`. Update this string to use a different model (e.g., `"gemini-2.5-pro"` for higher quality). Check [Google's documentation](https://ai.google.dev/models) for available models and their capabilities.
+The model is specified on line 85 as `"gemini-1.5-flash"`. Update this string to use a different model (e.g., `"gemini-2.5-pro"` for higher quality). Check [Google's documentation](https://ai.google.dev/models) for available models and their capabilities.
+
+### Adjusting MIME Type Detection
+Files default to `application/pdf` (line 94), and images use `image/jpeg` (line 93). If supporting additional file types, update the MIME type logic based on `event.message.type`.
 
 ### Changing Google Drive folder
-Update `googleDriveFolderId` in the config object (line 13).
+Update the `GOOGLE_DRIVE_FOLDER_ID` environment variable (or in `.env.local` for local development).
 
-### Modifying USER messages
-Edit the Japanese messages on lines 85 and 95 to change what users see in response to successful or failed analysis.
+### Modifying User Messages
+Edit the Japanese messages to change what users see:
+- Line 75: Error message for blob download failure
+- Line 112: Error message for Gemini analysis failure
+- Line 140: Success message after analysis
+- Line 150: Error message for Google Drive/reply failure
 
 ## Dependencies
 
@@ -196,15 +212,18 @@ katsudou-bot/
 
 ## Security Notes
 
-- **⚠️ Webhook signature verification is missing**: The `channelSecret` is defined but never used. LINE recommends verifying the `X-Line-Signature` header to prevent spoofed webhook requests. This should be implemented before production use.
-- **Service account permissions**: Ensure the service account (from `service-account-key.json`) has write access to the target Google Drive folder. Overly permissive scopes should be reviewed.
-- **Rate limiting**: No exponential backoff or rate limiting for Gemini or Drive API calls. High message volume could trigger API quota limits.
+- **Webhook signature verification** ✅: Implemented via `verifyLineSignature()` (lines 16-22). All incoming requests are validated with the `X-Line-Signature` header. Invalid signatures return 401 Unauthorized.
+- **Credentials management** ✅: All API credentials are stored in Firebase Secret Manager and injected as environment variables at runtime. Never hardcoded or committed to Git.
+- **Service account permissions**: Ensure the service account (from `service-account-key.json`) has write access to the target Google Drive folder. Overly permissive scopes should be reviewed. Currently uses scope: `https://www.googleapis.com/auth/drive`
+- **Rate limiting**: No exponential backoff or rate limiting for Gemini or Drive API calls. High message volume could trigger API quota limits. Consider implementing retry logic with exponential backoff for production use.
 
 ## Implementation Notes
 
 - **Message types**: Only `file` and `image` message types trigger analysis. Other types (text, sticker, video, etc.) are ignored without user notification.
-- **File names in Google Drive**: Generated using `LINE_Report_${Date.now()}.md`. This ensures uniqueness but doesn't preserve original file names or provide user-friendly naming.
+- **MIME type handling**: Files use `application/pdf` by default; images use `image/jpeg`. Both are sent to Gemini for analysis (lines 93-94).
+- **File names in Google Drive**: Generated using `LINE_Report_${Date.now()}.md` (line 121). This ensures uniqueness but doesn't preserve original file names or provide user-friendly naming.
 - **Gemini categorization**: The prompt instructs analysis to categorize content as: 報告書（reports）、日程・スケジュール（schedules）、連絡事項（notifications）
-- **YAML metadata**: The Gemini prompt asks for `deadline: YYYY-MM-DD` and `event_date: YYYY-MM-DD` fields in the Markdown, which Obsidian uses for frontmatter metadata.
-- **Japanese responses**: User-facing messages are hardcoded in Japanese (lines 85, 95).
+- **YAML metadata**: The Gemini prompt asks for `deadline: YYYY-MM-DD` and `event_date: YYYY-MM-DD` fields in the Markdown frontmatter, which Obsidian uses for note metadata (lines 89-90).
+- **Japanese responses**: User-facing messages are hardcoded in Japanese (lines 75, 112, 140, 150).
+- **Response mechanism**: All interactions use LINE's `replyMessage()` API with the original `replyToken` from the webhook event. This ensures replies stay in the same conversation thread.
 - **Obsidian sync**: Google Drive folder is the integration point; Obsidian syncs this folder to the local vault via a third-party sync tool (e.g., rclone, sync.com).
